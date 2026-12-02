@@ -3,6 +3,7 @@ import {
   TOPIC_CONSUMER_ASSIGNMENT_TIMEOUT_MS,
 } from '../../src/kafka/subscribers/constants';
 import { RedisSubscriber } from '../../src/kafka/subscribers/redis-subscriber';
+import { appendTopicMessageWithDedupe } from '../../src/kafka/subscribers/redis-topic-dedupe';
 import { ensureTopicConsumerRunning } from '../../src/kafka/subscribers/topic-consumers-manager';
 import { getRedisClient } from '../../src/redis/redis-client';
 
@@ -12,9 +13,67 @@ jest.mock('../../src/kafka/subscribers/topic-consumers-manager', () => ({
   ensureTopicConsumerRunning: jest.fn(),
 }));
 jest.mock('../../src/kafka/schema-registry', () => ({ decode: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../../src/kafka/subscribers/redis-topic-dedupe', () => ({
+  appendTopicMessageWithDedupe: jest.fn().mockResolvedValue('inserted'),
+}));
 
 const mockGetRedisClient = getRedisClient as jest.MockedFunction<typeof getRedisClient>;
 const mockEnsureTopicConsumerRunning = ensureTopicConsumerRunning as jest.MockedFunction<typeof ensureTopicConsumerRunning>;
+const mockAppendTopicMessageWithDedupe = appendTopicMessageWithDedupe as jest.MockedFunction<
+  typeof appendTopicMessageWithDedupe
+>;
+
+describe('RedisSubscriber.addMessage fencing', () => {
+  const subscribeParams = { brokers: ['kafka:9092'], topic: 'test-topic' };
+  const payload = (offset: string) => ({
+    heartbeat: jest.fn(),
+    message: {
+      attributes: 0,
+      headers: {},
+      key: null,
+      offset,
+      timestamp: '1700000000000',
+      value: Buffer.from('{"a":1}'),
+    },
+    partition: 0,
+    pause: jest.fn(),
+    topic: 'test-topic',
+  });
+
+  beforeEach(() => {
+    mockAppendTopicMessageWithDedupe.mockClear();
+    mockGetRedisClient.mockReturnValue({} as never);
+  });
+
+  it('stores messages while the topic consumer is not fenced', async () => {
+    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true });
+
+    await subscriber.addMessage(payload('1') as never);
+
+    expect(mockAppendTopicMessageWithDedupe).toHaveBeenCalledTimes(1);
+    expect(subscriber.isFenced()).toBe(false);
+  });
+
+  it('drops messages delivered after the topic consumer was fenced', async () => {
+    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true });
+
+    subscriber.fence();
+    await subscriber.addMessage(payload('2') as never);
+
+    expect(subscriber.isFenced()).toBe(true);
+    expect(mockAppendTopicMessageWithDedupe).not.toHaveBeenCalled();
+  });
+
+  it('drops a message whose decoding was in flight when the consumer was fenced', async () => {
+    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true });
+
+    const adding = subscriber.addMessage(payload('3') as never);
+    subscriber.fence();
+    await adding;
+
+    expect(mockAppendTopicMessageWithDedupe).not.toHaveBeenCalled();
+  });
+});
 
 describe('RedisSubscriber.reseekToLatestMessages', () => {
   const subscribeParams = { brokers: ['kafka:9092'], topic: 'test-topic' };

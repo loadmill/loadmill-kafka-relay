@@ -48,6 +48,10 @@ export type RedisSubscriberOptions = {
 
 export class RedisSubscriber extends Subscriber {
   private expectedTopicPartitions: number[] = [];
+  // Set when the topic consumer manager stops this consumer. A fenced consumer never writes to the
+  // shared topic buffer again, even if its Kafka disconnect has not completed yet, so a slow
+  // disconnect cannot race a successor leader's consumer.
+  private fenced = false;
   private redisClient: RedisClient = getRedisClient();
   readonly instanceId: string = thisRelayInstanceId;
 
@@ -63,8 +67,20 @@ export class RedisSubscriber extends Subscriber {
     debugParams && (this.instanceId = debugParams.instanceId);
   }
 
+  fence(): void {
+    this.fenced = true;
+  }
+
+  isFenced(): boolean {
+    return this.fenced;
+  }
+
   async addMessage(payload: EachMessagePayload): Promise<void> {
     const { message, partition } = payload;
+    if (this.fenced) {
+      log.debug({ offset: message.offset, partition, topic: this.topic }, 'Dropped message from fenced topic consumer');
+      return;
+    }
     let consumedMessage: ConsumedMessage;
     try {
       consumedMessage = await fromKafkaToConsumedMessage(message);
@@ -86,6 +102,12 @@ export class RedisSubscriber extends Subscriber {
       partition,
       value: normalizedValue,
     };
+
+    // Decoding awaits the schema registry, so the consumer may have been fenced meanwhile.
+    if (this.fenced) {
+      log.debug({ offset: message.offset, partition, topic: this.topic }, 'Dropped message from fenced topic consumer');
+      return;
+    }
 
     const serializedMessage = JSON.stringify(messageToStore);
     const messagesKey = toTopicMessagesKey(this.topic);
