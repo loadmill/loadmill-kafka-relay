@@ -8,6 +8,7 @@ import {
   TOPIC_LEADER_READY_WAIT_TIMEOUT_MS,
   TOPIC_LEADERSHIP_RELEASE_TIMEOUT_MS,
 } from '../../src/kafka/subscribers/constants';
+import { RedisSubscriber } from '../../src/kafka/subscribers/redis-subscriber';
 import { ensureTopicConsumerRunning } from '../../src/kafka/subscribers/topic-consumers-manager';
 import { getRedisClient } from '../../src/redis/redis-client';
 
@@ -179,6 +180,22 @@ describe('ensureTopicConsumerRunning', () => {
 
     expect(redis.getReadyLeader()).toBe(ownershipToken);
     expect(mockSubscribeAsTopicConsumer).toHaveBeenCalledWith();
+  });
+
+  it('gives the topic consumer the ownership token that holds the leader key', async () => {
+    const redis = createRedisState();
+    const topic = nextTopic();
+    mockGetRedisClient.mockReturnValue(redis.client as never);
+
+    await ensureTopicConsumerRunning({ brokers: ['kafka:9092'], topic }, subscribeOptions);
+
+    const ownershipToken = redis.getLeader();
+    expectTestOwnershipToken(ownershipToken);
+    expect(RedisSubscriber).toHaveBeenCalledWith(
+      { brokers: ['kafka:9092'], topic },
+      subscribeOptions,
+      { asTopicConsumer: true, ownershipToken },
+    );
   });
 
   it('serializes concurrent cold starts for the same topic', async () => {

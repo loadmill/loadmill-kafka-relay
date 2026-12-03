@@ -333,7 +333,7 @@ const startTopicConsumerIfLeader = async (
   const candidate = new RedisSubscriber(
     { brokers, topic },
     { connectionTimeout, sasl, ssl },
-    { asTopicConsumer: true },
+    { asTopicConsumer: true, ownershipToken },
   );
   entry.startingConsumer = candidate;
   await candidate.subscribeAsTopicConsumer();
@@ -677,10 +677,11 @@ const stopTopicConsumerEntry = async (
   entry.unhealthyAssignmentChecks = 0;
 
   if (consumers.length > 0) {
-    // Fence before disconnecting: from here on these consumers never write to the shared topic
-    // buffer, so it is safe for a successor leader to start even while a slow Kafka disconnect
-    // (e.g. leaving a group mid-rebalance on a freshly created topic) is still in progress. Any
-    // write already past the fence check is rejected by the per-partition offset watermark.
+    // Fence before disconnecting so these consumers stop writing at once, even while a slow Kafka
+    // disconnect (e.g. leaving a group mid-rebalance on a freshly created topic) is still in
+    // progress. A write already past the fence check is still safe: every write checks this
+    // consumer's ownership token against the topic's leader key atomically in Redis, so once a
+    // successor holds leadership the old consumer's writes are rejected.
     consumers.forEach((consumer) => consumer.fence());
 
     const disconnecting = Promise.all(consumers.map(async (consumer) => {

@@ -2,7 +2,7 @@ import {
   TOPIC_CONSUMER_ASSIGNMENT_POLL_INTERVAL_MS,
   TOPIC_CONSUMER_ASSIGNMENT_TIMEOUT_MS,
 } from '../../src/kafka/subscribers/constants';
-import { RedisSubscriber } from '../../src/kafka/subscribers/redis-subscriber';
+import { RedisSubscriber, RESET_WATERMARKS_IF_LEADER_SCRIPT } from '../../src/kafka/subscribers/redis-subscriber';
 import { appendTopicMessageWithDedupe } from '../../src/kafka/subscribers/redis-topic-dedupe';
 import { ensureTopicConsumerRunning } from '../../src/kafka/subscribers/topic-consumers-manager';
 import { getRedisClient } from '../../src/redis/redis-client';
@@ -25,6 +25,7 @@ const mockAppendTopicMessageWithDedupe = appendTopicMessageWithDedupe as jest.Mo
 
 describe('RedisSubscriber.addMessage fencing', () => {
   const subscribeParams = { brokers: ['kafka:9092'], topic: 'test-topic' };
+  const ownershipToken = 'test-instance:1';
   const payload = (offset: string) => ({
     heartbeat: jest.fn(),
     message: {
@@ -46,16 +47,36 @@ describe('RedisSubscriber.addMessage fencing', () => {
   });
 
   it('stores messages while the topic consumer is not fenced', async () => {
-    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true });
+    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true, ownershipToken });
 
     await subscriber.addMessage(payload('1') as never);
 
     expect(mockAppendTopicMessageWithDedupe).toHaveBeenCalledTimes(1);
+    expect(mockAppendTopicMessageWithDedupe).toHaveBeenCalledWith(expect.objectContaining({
+      leaderKey: 'kafka-relay:topics:v3:test-topic:leader',
+      offset: '1',
+      ownershipToken,
+    }));
     expect(subscriber.isFenced()).toBe(false);
   });
 
-  it('drops messages delivered after the topic consumer was fenced', async () => {
+  it('accepts a write the leadership check rejects without throwing', async () => {
+    mockAppendTopicMessageWithDedupe.mockResolvedValueOnce('not-leader');
+    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true, ownershipToken });
+
+    await expect(subscriber.addMessage(payload('4') as never)).resolves.toBeUndefined();
+  });
+
+  it('never writes from a subscriber that has no ownership token', async () => {
     const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true });
+
+    await subscriber.addMessage(payload('5') as never);
+
+    expect(mockAppendTopicMessageWithDedupe).not.toHaveBeenCalled();
+  });
+
+  it('drops messages delivered after the topic consumer was fenced', async () => {
+    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true, ownershipToken });
 
     subscriber.fence();
     await subscriber.addMessage(payload('2') as never);
@@ -65,7 +86,7 @@ describe('RedisSubscriber.addMessage fencing', () => {
   });
 
   it('drops a message whose decoding was in flight when the consumer was fenced', async () => {
-    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true });
+    const subscriber = new RedisSubscriber(subscribeParams, {}, { asTopicConsumer: true, ownershipToken });
 
     const adding = subscriber.addMessage(payload('3') as never);
     subscriber.fence();
@@ -90,11 +111,14 @@ describe('RedisSubscriber.reseekToLatestMessages', () => {
     return { _admin: admin, admin: jest.fn().mockReturnValue(admin) };
   };
 
-  const makeRedisClient = () => ({ del: jest.fn().mockResolvedValue(1) });
+  const leaderKey = 'kafka-relay:topics:v3:test-topic:leader';
+  const ownershipToken = 'test-instance:1';
+
+  const makeRedisClient = (resetResult = 1) => ({ eval: jest.fn().mockResolvedValue(resetResult) });
 
   const createSubscriber = (redisClient: ReturnType<typeof makeRedisClient>) => {
     mockGetRedisClient.mockReturnValue(redisClient as never);
-    return new RedisSubscriber(subscribeParams, {});
+    return new RedisSubscriber(subscribeParams, {}, { ownershipToken });
   };
 
   it('throws when consumer is not initialized', async () => {
@@ -112,11 +136,11 @@ describe('RedisSubscriber.reseekToLatestMessages', () => {
     );
   });
 
-  it('deletes the watermark key before seeking any partition', async () => {
+  it('resets the watermark key, checked against leadership, before seeking any partition', async () => {
     const callOrder: string[] = [];
     const redisClient = {
-      del: jest.fn().mockImplementation(() => {
-        callOrder.push('del');
+      eval: jest.fn().mockImplementation(() => {
+        callOrder.push('reset');
         return Promise.resolve(1);
       }),
     };
@@ -133,9 +157,13 @@ describe('RedisSubscriber.reseekToLatestMessages', () => {
 
     await subscriber.reseekToLatestMessages();
 
-    expect(callOrder[0]).toBe('del');
+    expect(callOrder[0]).toBe('reset');
     expect(callOrder).toContain('seek');
-    expect(redisClient.del).toHaveBeenCalledWith(watermarkKey);
+    expect(redisClient.eval).toHaveBeenCalledTimes(1);
+    expect(redisClient.eval).toHaveBeenCalledWith(RESET_WATERMARKS_IF_LEADER_SCRIPT, {
+      arguments: [ownershipToken],
+      keys: [leaderKey, watermarkKey],
+    });
   });
 
   it('seeks every partition returned by the admin client', async () => {
@@ -161,18 +189,19 @@ describe('RedisSubscriber.reseekToLatestMessages', () => {
     expect(consumer.seek).toHaveBeenCalledWith({ offset: '0', partition: 2, topic: 'test-topic' });
   });
 
-  it('deletes watermark for the correct topic key', async () => {
-    const redisClient = makeRedisClient();
-    const { admin: kafkaAdmin } = makeKafka([{ high: '1', low: '0', offset: '0', partition: 0 }]);
+  it('neither resets nor seeks once another instance holds the topic leadership', async () => {
+    const consumer = makeConsumer();
+    const { _admin: admin, admin: kafkaAdmin } = makeKafka([{ high: '1', low: '0', offset: '0', partition: 0 }]);
 
-    const subscriber = createSubscriber(redisClient as never);
-    subscriber.consumer = makeConsumer() as never;
+    const subscriber = createSubscriber(makeRedisClient(0));
+    subscriber.consumer = consumer as never;
     subscriber.kafka = { admin: kafkaAdmin } as never;
 
-    await subscriber.reseekToLatestMessages();
-
-    expect(redisClient.del).toHaveBeenCalledTimes(1);
-    expect(redisClient.del).toHaveBeenCalledWith(watermarkKey);
+    await expect(subscriber.reseekToLatestMessages()).rejects.toThrow(
+      'Lost topic leadership while re-seeking consumer for test-topic',
+    );
+    expect(admin.fetchTopicOffsets).not.toHaveBeenCalled();
+    expect(consumer.seek).not.toHaveBeenCalled();
   });
 });
 
