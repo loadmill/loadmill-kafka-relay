@@ -6,6 +6,7 @@ import {
   incrementSubscribeCalls,
 } from './diagnostics/endpoint-counters';
 import { ClientError } from './errors';
+import { checkHealth } from './health';
 import { injectEnvVars } from './inject-env';
 import { getConnectionTimeout } from './kafka/connection-timeout';
 import { consume } from './kafka/consume';
@@ -43,6 +44,12 @@ const app = Fastify({
 
 app.get('/', async () => {
   return { hello: `From ${APP_NAME}` };
+});
+
+app.get('/health', async (_request, reply) => {
+  const report = await checkHealth();
+  void reply.code(report.healthy ? 200 : 503);
+  return report;
 });
 
 app.post('/subscribe', {
