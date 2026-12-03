@@ -25,6 +25,7 @@ import {
   normalizeConsumedMessageValue,
 } from './messages';
 import {
+  toTopicLeaderKey,
   toTopicMessagesKey,
   toTopicPartitionOffsetWatermarksKey,
 } from './redis-keys';
@@ -40,14 +41,31 @@ import {
   toSkippedMessage,
 } from './undecodable-messages';
 
+// KEYS: leader, watermarks; ARGV: ownership token. Returns 0 when not the leader, 1 when reset.
+export const RESET_WATERMARKS_IF_LEADER_SCRIPT = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+redis.call('DEL', KEYS[2])
+return 1
+`.trim();
+
 export type RedisSubscriberOptions = {
   asTopicConsumer?: boolean;
   debugParams?: { instanceId: string };
+  // Leadership token of the topic consumer. Every write to the shared topic state is checked
+  // against the topic's leader key in Redis, so only the current leader's consumer can write.
+  ownershipToken?: string;
   takeOverParams?: TakeOverParams;
 };
 
 export class RedisSubscriber extends Subscriber {
   private expectedTopicPartitions: number[] = [];
+  // Set when the topic consumer manager stops this consumer, so it stops writing at once instead of
+  // waiting for a slow Kafka disconnect. The guarantee against racing a successor leader is the
+  // leadership check that runs inside each Redis write; this flag only avoids pointless work.
+  private fenced = false;
+  private readonly ownershipToken?: string;
   private redisClient: RedisClient = getRedisClient();
   readonly instanceId: string = thisRelayInstanceId;
 
@@ -56,15 +74,33 @@ export class RedisSubscriber extends Subscriber {
     subscribeOptions: SubscribeOptions,
     options?: RedisSubscriberOptions,
   ) {
-    const { takeOverParams, debugParams, asTopicConsumer = false } = options ?? {};
+    const { takeOverParams, debugParams, asTopicConsumer = false, ownershipToken } = options ?? {};
     const groupId = asTopicConsumer ? toTopicGroupId(subscribeParams.topic) : undefined;
     super(subscribeParams, subscribeOptions, takeOverParams?.id, groupId, asTopicConsumer);
     takeOverParams && (this.timeOfSubscription = takeOverParams.timeOfSubscription);
     debugParams && (this.instanceId = debugParams.instanceId);
+    this.ownershipToken = ownershipToken;
+  }
+
+  fence(): void {
+    this.fenced = true;
+  }
+
+  isFenced(): boolean {
+    return this.fenced;
   }
 
   async addMessage(payload: EachMessagePayload): Promise<void> {
     const { message, partition } = payload;
+    const ownershipToken = this.ownershipToken;
+    if (!ownershipToken) {
+      log.error({ offset: message.offset, partition, topic: this.topic }, 'Dropped message: topic consumer has no ownership token');
+      return;
+    }
+    if (this.fenced) {
+      this.logDroppedMessage(message.offset, partition);
+      return;
+    }
     let consumedMessage: ConsumedMessage;
     try {
       consumedMessage = await fromKafkaToConsumedMessage(message);
@@ -72,9 +108,18 @@ export class RedisSubscriber extends Subscriber {
       if (!(error instanceof UndecodableMessageError)) {
         throw error;
       }
+      // Decoding awaits the schema registry, so the consumer may have been fenced meanwhile.
+      if (this.fenced) {
+        this.logDroppedMessage(message.offset, partition);
+        return;
+      }
       const skipped = toSkippedMessage(payload, error);
+      const recorded = await recordSkippedMessageInRedis(this.redisClient, this.topic, ownershipToken, skipped);
+      if (!recorded) {
+        this.logDroppedMessage(message.offset, partition);
+        return;
+      }
       logSkippedMessage(this.topic, skipped);
-      await recordSkippedMessageInRedis(this.redisClient, this.topic, skipped);
       return;
     }
 
@@ -87,13 +132,21 @@ export class RedisSubscriber extends Subscriber {
       value: normalizedValue,
     };
 
+    // Decoding awaits the schema registry, so the consumer may have been fenced meanwhile.
+    if (this.fenced) {
+      this.logDroppedMessage(message.offset, partition);
+      return;
+    }
+
     const serializedMessage = JSON.stringify(messageToStore);
     const messagesKey = toTopicMessagesKey(this.topic);
     const watermarkKey = toTopicPartitionOffsetWatermarksKey(this.topic);
     const result = await appendTopicMessageWithDedupe({
+      leaderKey: toTopicLeaderKey(this.topic),
       maxMessages: MAX_TOPIC_MESSAGES_LENGTH,
       messagesKey,
       offset: message.offset,
+      ownershipToken,
       partition,
       redisClient: this.redisClient,
       serializedMessage,
@@ -103,17 +156,33 @@ export class RedisSubscriber extends Subscriber {
     });
     if (result === 'duplicate') {
       log.debug({ offset: message.offset, partition, topic: this.topic }, 'Skipped duplicate topic message');
+    } else if (result === 'not-leader') {
+      this.logDroppedMessage(message.offset, partition);
     }
+  }
+
+  private logDroppedMessage(offset: string, partition: number): void {
+    log.debug({ offset, partition, topic: this.topic }, 'Dropped message: topic consumer is fenced or no longer the topic leader');
   }
 
   // Re-seeks a running topic consumer to latest messages and resets the
   // deduplication watermark so replayed messages are not silently dropped.
+  // The reset is leader-checked like every other write: a stale re-seek must not clear the
+  // watermarks a successor leader is already advancing.
   async reseekToLatestMessages(): Promise<void> {
     if (!this.consumer || !this.kafka) {
       throw new Error('Kafka consumer is not initialized');
     }
-    const watermarkKey = toTopicPartitionOffsetWatermarksKey(this.topic);
-    await this.redisClient.del(watermarkKey);
+    if (!this.ownershipToken) {
+      throw new Error(`Topic consumer for ${this.topic} has no ownership token`);
+    }
+    const reset = await this.redisClient.eval(RESET_WATERMARKS_IF_LEADER_SCRIPT, {
+      arguments: [this.ownershipToken],
+      keys: [toTopicLeaderKey(this.topic), toTopicPartitionOffsetWatermarksKey(this.topic)],
+    });
+    if (Number(reset) !== 1) {
+      throw new Error(`Lost topic leadership while re-seeking consumer for ${this.topic}`);
+    }
     const partitions = await getSeekOffsets(this.kafka, this.topic);
     await seekToPartitions(this.consumer, partitions, this.topic);
   }

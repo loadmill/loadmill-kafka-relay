@@ -6,7 +6,7 @@ import { RedisClient } from '../../redis/types';
 import { UndecodableMessageError } from '../schema-registry';
 
 import { MAX_TOPIC_MESSAGES_LENGTH, TOPIC_MESSAGES_TTL_SECONDS } from './constants';
-import { toTopicSkippedMessagesKey } from './redis-keys';
+import { toTopicLeaderKey, toTopicSkippedMessagesKey } from './redis-keys';
 
 export type SkippedMessage = {
   offset: string;
@@ -35,19 +35,41 @@ export const logSkippedMessage = (topic: string, skipped: SkippedMessage): void 
   );
 };
 
+// Same leadership check as the message append: a consumer that is no longer the topic's leader
+// never records a skipped message, so a decode that fails after fencing leaves nothing behind.
+// KEYS: leader, skipped messages
+// ARGV: ownership token, score, record, max records, TTL seconds
+// Returns 0 when not the leader, 1 when recorded.
+export const RECORD_SKIPPED_MESSAGE_IF_LEADER_SCRIPT = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
+redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(tonumber(ARGV[4]) + 1))
+redis.call('EXPIRE', KEYS[2], ARGV[5])
+return 1
+`.trim();
+
 // Kept beside the topic's messages, with the same TTL and length cap. The member is the message's
 // coordinates, so a message seen again after a re-seek is stored once.
+// Returns false when this consumer no longer holds the topic's leadership.
 export const recordSkippedMessageInRedis = async (
   redisClient: RedisClient,
   topic: string,
+  ownershipToken: string,
   skipped: SkippedMessage,
-): Promise<void> => {
-  const key = toTopicSkippedMessagesKey(topic);
-  await redisClient.multi()
-    .zAdd(key, { score: skipped.timestamp, value: JSON.stringify(skipped) })
-    .zRemRangeByRank(key, 0, -(MAX_TOPIC_MESSAGES_LENGTH + 1))
-    .expire(key, TOPIC_MESSAGES_TTL_SECONDS)
-    .exec();
+): Promise<boolean> => {
+  const result = await redisClient.eval(RECORD_SKIPPED_MESSAGE_IF_LEADER_SCRIPT, {
+    arguments: [
+      ownershipToken,
+      String(skipped.timestamp),
+      JSON.stringify(skipped),
+      String(MAX_TOPIC_MESSAGES_LENGTH),
+      String(TOPIC_MESSAGES_TTL_SECONDS),
+    ],
+    keys: [toTopicLeaderKey(topic), toTopicSkippedMessagesKey(topic)],
+  });
+  return Number(result) === 1;
 };
 
 export const getSkippedMessagesFromRedis = async (topic: string): Promise<SkippedMessage[]> => {

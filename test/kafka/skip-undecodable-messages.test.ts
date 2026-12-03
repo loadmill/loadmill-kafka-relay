@@ -4,7 +4,9 @@ import { noMessageFoundReason } from '../../src/kafka/consume';
 import { decode, UndecodableMessageError } from '../../src/kafka/schema-registry';
 import { getSkippedMessages } from '../../src/kafka/subscribers';
 import { RedisSubscriber } from '../../src/kafka/subscribers/redis-subscriber';
+import { APPEND_TOPIC_MESSAGE_IF_LEADER_SCRIPT } from '../../src/kafka/subscribers/redis-topic-dedupe';
 import { Subscriber } from '../../src/kafka/subscribers/subscriber';
+import { RECORD_SKIPPED_MESSAGE_IF_LEADER_SCRIPT } from '../../src/kafka/subscribers/undecodable-messages';
 import { getRedisClient } from '../../src/redis/redis-client';
 
 jest.mock('../../src/redis/redis-client');
@@ -31,20 +33,18 @@ const payload = (offset: string, value = `value-${offset}`): EachMessagePayload 
   topic,
 } as unknown as EachMessagePayload);
 
-const makeRedisClient = () => {
-  const multi = {
-    exec: jest.fn().mockResolvedValue([]),
-    expire: jest.fn(),
-    hSet: jest.fn(),
-    zAdd: jest.fn(),
-    zRemRangeByRank: jest.fn(),
-  };
-  multi.expire.mockReturnValue(multi);
-  multi.hSet.mockReturnValue(multi);
-  multi.zAdd.mockReturnValue(multi);
-  multi.zRemRangeByRank.mockReturnValue(multi);
-  return { _multi: multi, hGet: jest.fn().mockResolvedValue(null), multi: jest.fn().mockReturnValue(multi) };
-};
+// Each write is one leader-checked script; `leader` controls whether this consumer still holds the topic.
+const makeRedisClient = ({ leader = true } = {}) => ({
+  eval: jest.fn().mockImplementation(async (script: string) => {
+    if (!leader) {
+      return script === APPEND_TOPIC_MESSAGE_IF_LEADER_SCRIPT ? -1 : 0;
+    }
+    return 1;
+  }),
+});
+
+const evalCalls = (redisClient: ReturnType<typeof makeRedisClient>, script: string) =>
+  redisClient.eval.mock.calls.filter(([calledScript]) => calledScript === script);
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -98,32 +98,38 @@ describe('fromKafkaToConsumedMessage with real decode', () => {
 });
 
 describe('RedisSubscriber.addMessage (multi instance)', () => {
+  const ownershipToken = 'test-instance:1';
+  const leaderKey = 'kafka-relay:topics:v3:core.fct.captured-order.test:leader';
+  const skippedKey = 'kafka-relay:topics:v3:core.fct.captured-order.test:skipped-messages';
+  const messagesKey = 'kafka-relay:topics:v3:core.fct.captured-order.test:messages';
   const subscriber = (redisClient: ReturnType<typeof makeRedisClient>) => {
     mockGetRedisClient.mockReturnValue(redisClient as never);
-    return new RedisSubscriber({ brokers: ['kafka:9092'], topic }, {});
+    return new RedisSubscriber({ brokers: ['kafka:9092'], topic }, {}, { asTopicConsumer: true, ownershipToken });
   };
 
-  it('records the undecodable message under the topic\'s skipped key and stores no message', async () => {
+  it('records the undecodable message under the topic\'s skipped key, checked against leadership, and stores no message', async () => {
     const redisClient = makeRedisClient();
     mockDecode.mockRejectedValueOnce(notFound());
 
     await expect(subscriber(redisClient).addMessage(payload('7'))).resolves.toBeUndefined();
 
-    const skippedKey = 'kafka-relay:topics:v3:core.fct.captured-order.test:skipped-messages';
-    expect(redisClient._multi.zAdd).toHaveBeenCalledTimes(1);
-    expect(redisClient._multi.zAdd).toHaveBeenCalledWith(skippedKey, {
-      score: 1700000000000,
-      value: JSON.stringify({
-        offset: '7',
-        partition: 0,
-        reason: 'Confluent_Schema_Registry - Schema 31394 not found',
-        schemaId: 31394,
-        timestamp: 1700000000000,
-      }),
+    expect(redisClient.eval).toHaveBeenCalledTimes(1);
+    expect(redisClient.eval).toHaveBeenCalledWith(RECORD_SKIPPED_MESSAGE_IF_LEADER_SCRIPT, {
+      arguments: [
+        ownershipToken,
+        '1700000000000',
+        JSON.stringify({
+          offset: '7',
+          partition: 0,
+          reason: 'Confluent_Schema_Registry - Schema 31394 not found',
+          schemaId: 31394,
+          timestamp: 1700000000000,
+        }),
+        '5000',
+        '600',
+      ],
+      keys: [leaderKey, skippedKey],
     });
-    expect(redisClient._multi.zRemRangeByRank).toHaveBeenCalledWith(skippedKey, 0, -5001);
-    expect(redisClient._multi.expire).toHaveBeenCalledWith(skippedKey, 600);
-    expect(redisClient._multi.hSet).not.toHaveBeenCalled();
   });
 
   it('stores the valid message that follows an undecodable one', async () => {
@@ -134,10 +140,12 @@ describe('RedisSubscriber.addMessage (multi instance)', () => {
     await s.addMessage(payload('7'));
     await s.addMessage(payload('8', '{"orderId":"valid-marker"}'));
 
-    const messagesKey = 'kafka-relay:topics:v3:core.fct.captured-order.test:messages';
-    const stored = redisClient._multi.zAdd.mock.calls.filter(([key]) => key === messagesKey);
+    const stored = evalCalls(redisClient, APPEND_TOPIC_MESSAGE_IF_LEADER_SCRIPT);
     expect(stored).toHaveLength(1);
-    expect(JSON.parse(stored[0][1].value)).toMatchObject({ offset: '8', value: '{"orderId":"valid-marker"}' });
+    const { arguments: args, keys } = stored[0][1] as { arguments: string[]; keys: string[] };
+    expect(keys).toEqual([leaderKey, messagesKey, 'kafka-relay:topics:v3:core.fct.captured-order.test:partition-offset-watermarks']);
+    expect(args[0]).toBe(ownershipToken);
+    expect(JSON.parse(args[4])).toMatchObject({ offset: '8', value: '{"orderId":"valid-marker"}' });
   });
 
   it('rethrows any other decode error and writes nothing', async () => {
@@ -146,7 +154,39 @@ describe('RedisSubscriber.addMessage (multi instance)', () => {
     mockDecode.mockRejectedValueOnce(outage);
 
     await expect(subscriber(redisClient).addMessage(payload('7'))).rejects.toBe(outage);
-    expect(redisClient.multi).not.toHaveBeenCalled();
+    expect(redisClient.eval).not.toHaveBeenCalled();
+  });
+
+  it('writes no skipped message when the consumer is fenced while the schema lookup is in flight', async () => {
+    const redisClient = makeRedisClient();
+    const s = subscriber(redisClient);
+    let rejectLookup: (error: Error) => void = () => undefined;
+    mockDecode.mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectLookup = reject;
+    }));
+
+    const adding = s.addMessage(payload('7'));
+    while (mockDecode.mock.calls.length === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    s.fence();
+    rejectLookup(notFound());
+
+    await expect(adding).resolves.toBeUndefined();
+    expect(redisClient.eval).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing once another instance holds the topic leadership', async () => {
+    const redisClient = makeRedisClient({ leader: false });
+    const s = subscriber(redisClient);
+    mockDecode.mockRejectedValueOnce(notFound());
+
+    await expect(s.addMessage(payload('7'))).resolves.toBeUndefined();
+    await expect(s.addMessage(payload('8'))).resolves.toBeUndefined();
+
+    // Both writes were attempted and rejected by the leadership check inside the script.
+    expect(evalCalls(redisClient, RECORD_SKIPPED_MESSAGE_IF_LEADER_SCRIPT)).toHaveLength(1);
+    expect(evalCalls(redisClient, APPEND_TOPIC_MESSAGE_IF_LEADER_SCRIPT)).toHaveLength(1);
   });
 });
 

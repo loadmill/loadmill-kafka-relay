@@ -333,7 +333,7 @@ const startTopicConsumerIfLeader = async (
   const candidate = new RedisSubscriber(
     { brokers, topic },
     { connectionTimeout, sasl, ssl },
-    { asTopicConsumer: true },
+    { asTopicConsumer: true, ownershipToken },
   );
   entry.startingConsumer = candidate;
   await candidate.subscribeAsTopicConsumer();
@@ -677,6 +677,13 @@ const stopTopicConsumerEntry = async (
   entry.unhealthyAssignmentChecks = 0;
 
   if (consumers.length > 0) {
+    // Fence before disconnecting so these consumers stop writing at once, even while a slow Kafka
+    // disconnect (e.g. leaving a group mid-rebalance on a freshly created topic) is still in
+    // progress. A write already past the fence check is still safe: every write checks this
+    // consumer's ownership token against the topic's leader key atomically in Redis, so once a
+    // successor holds leadership the old consumer's writes are rejected.
+    consumers.forEach((consumer) => consumer.fence());
+
     const disconnecting = Promise.all(consumers.map(async (consumer) => {
       log.warn({ reason, thisRelayInstanceId, topic }, 'Stopping topic consumer');
       if (consumer.consumer) {
@@ -691,8 +698,14 @@ const stopTopicConsumerEntry = async (
         new Error(`Timed out disconnecting topic consumer for ${topic}`),
       );
     } catch (error) {
-      log.fatal({ error, topic }, 'Unable to confirm topic consumer shutdown; exiting');
-      process.exit(1);
+      // Only this topic's consumer is affected. Exiting would drop every other topic's consumer
+      // and buffered state on this relay instance, so the fenced consumer is left to finish
+      // disconnecting in the background instead.
+      log.error({ error, reason, topic }, 'Topic consumer did not confirm shutdown in time; it is fenced and will finish disconnecting in the background');
+      disconnecting.then(
+        () => log.info({ topic }, 'Fenced topic consumer finished disconnecting'),
+        (disconnectError) => log.error({ error: disconnectError, topic }, 'Fenced topic consumer failed to disconnect'),
+      );
     }
   }
 

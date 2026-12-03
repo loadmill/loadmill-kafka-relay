@@ -1,119 +1,57 @@
 import {
+  APPEND_TOPIC_MESSAGE_IF_LEADER_SCRIPT,
   appendTopicMessageWithDedupe,
-  compareOffsetStrings,
-  isIncomingOffsetNewer,
 } from '../../src/kafka/subscribers/redis-topic-dedupe';
 
-describe('redis topic dedupe offset comparisons', () => {
-  describe('compareOffsetStrings', () => {
-    it('returns 0 for equal offsets', () => {
-      expect(compareOffsetStrings('29123', '29123')).toBe(0);
-    });
+type RedisClientParam = Parameters<typeof appendTopicMessageWithDedupe>[0]['redisClient'];
 
-    it('returns positive number when left is greater', () => {
-      expect(compareOffsetStrings('29124', '29123')).toBeGreaterThan(0);
-    });
+describe('appendTopicMessageWithDedupe', () => {
+  const baseParams = {
+    leaderKey: 'kafka-relay:topics:test-topic:leader',
+    maxMessages: 5000,
+    messagesKey: 'kafka-relay:topics:test-topic:messages',
+    offset: '29123',
+    ownershipToken: 'test-instance:1',
+    partition: 0,
+    serializedMessage: '{"offset":"29123","partition":0}',
+    timestamp: 1700000000000,
+    ttlSeconds: 600,
+    watermarkKey: 'kafka-relay:topics:test-topic:partition-offset-watermarks',
+  };
 
-    it('returns negative number when left is smaller', () => {
-      expect(compareOffsetStrings('29122', '29123')).toBeLessThan(0);
+  const append = (scriptResult: number) => {
+    const evalMock = jest.fn().mockResolvedValue(scriptResult);
+    const result = appendTopicMessageWithDedupe({
+      ...baseParams,
+      redisClient: { eval: evalMock } as unknown as RedisClientParam,
     });
+    return { evalMock, result };
+  };
 
-    it('compares large integer-strings safely', () => {
-      const current = '18446744073709551614';
-      const incoming = '18446744073709551615';
-      expect(compareOffsetStrings(incoming, current)).toBeGreaterThan(0);
+  it('checks leadership, compares the offset and writes in one script call', async () => {
+    const { evalMock, result } = append(1);
+
+    await expect(result).resolves.toBe('inserted');
+    expect(evalMock).toHaveBeenCalledTimes(1);
+    expect(evalMock).toHaveBeenCalledWith(APPEND_TOPIC_MESSAGE_IF_LEADER_SCRIPT, {
+      arguments: [
+        baseParams.ownershipToken,
+        '0',
+        baseParams.offset,
+        String(baseParams.timestamp),
+        baseParams.serializedMessage,
+        String(baseParams.maxMessages),
+        String(baseParams.ttlSeconds),
+      ],
+      keys: [baseParams.leaderKey, baseParams.messagesKey, baseParams.watermarkKey],
     });
   });
 
-  describe('isIncomingOffsetNewer', () => {
-    it('accepts first offset when no watermark exists', () => {
-      expect(isIncomingOffsetNewer(null, '1')).toBe(true);
-    });
-
-    it('rejects same offset as duplicate', () => {
-      expect(isIncomingOffsetNewer('120', '120')).toBe(false);
-    });
-
-    it('rejects lower offset as duplicate', () => {
-      expect(isIncomingOffsetNewer('120', '119')).toBe(false);
-    });
-
-    it('accepts higher offset', () => {
-      expect(isIncomingOffsetNewer('120', '121')).toBe(true);
-    });
+  it('reports a duplicate when the offset is not newer than the watermark', async () => {
+    await expect(append(0).result).resolves.toBe('duplicate');
   });
 
-  describe('appendTopicMessageWithDedupe', () => {
-    const baseParams = {
-      maxMessages: 5000,
-      messagesKey: 'kafka-relay:topics:test-topic:messages',
-      offset: '29123',
-      partition: 0,
-      serializedMessage: '{"offset":"29123","partition":0}',
-      timestamp: 1700000000000,
-      ttlSeconds: 600,
-      watermarkKey: 'kafka-relay:topics:test-topic:partition-offset-watermarks',
-    };
-
-    type MockTxn = {
-      exec: jest.Mock<Promise<unknown[]>, []>;
-      expire: jest.Mock<MockTxn, [string, number]>;
-      hSet: jest.Mock<MockTxn, [string, string, string]>;
-      zAdd: jest.Mock<MockTxn, [string, { score: number; value: string }]>;
-      zRemRangeByRank: jest.Mock<MockTxn, [string, number, number]>;
-    };
-
-    const createTxn = (): MockTxn => {
-      const txn = {
-        exec: jest.fn<Promise<unknown[]>, []>().mockResolvedValue(['OK']),
-        expire: jest.fn<MockTxn, [string, number]>(),
-        hSet: jest.fn<MockTxn, [string, string, string]>(),
-        zAdd: jest.fn<MockTxn, [string, { score: number; value: string }]>(),
-        zRemRangeByRank: jest.fn<MockTxn, [string, number, number]>(),
-      };
-      txn.zAdd.mockReturnValue(txn);
-      txn.zRemRangeByRank.mockReturnValue(txn);
-      txn.hSet.mockReturnValue(txn);
-      txn.expire.mockReturnValue(txn);
-      return txn;
-    };
-
-    it('returns duplicate and skips transaction when offset is not newer', async () => {
-      const txn = createTxn();
-      const hGet = jest.fn<Promise<string | null>, [string, string]>().mockResolvedValue('29123');
-      const multi = jest.fn<MockTxn, []>().mockReturnValue(txn);
-      const redisClient = { hGet, multi };
-
-      const result = await appendTopicMessageWithDedupe({
-        ...baseParams,
-        redisClient: redisClient as unknown as Parameters<typeof appendTopicMessageWithDedupe>[0]['redisClient'],
-      });
-
-      expect(result).toBe('duplicate');
-      expect(hGet).toHaveBeenCalledWith(baseParams.watermarkKey, '0');
-      expect(multi).not.toHaveBeenCalled();
-      expect(txn.exec).not.toHaveBeenCalled();
-    });
-
-    it('inserts message when offset is newer', async () => {
-      const txn = createTxn();
-      const hGet = jest.fn<Promise<string | null>, [string, string]>().mockResolvedValue('29122');
-      const multi = jest.fn<MockTxn, []>().mockReturnValue(txn);
-      const redisClient = { hGet, multi };
-
-      const result = await appendTopicMessageWithDedupe({
-        ...baseParams,
-        redisClient: redisClient as unknown as Parameters<typeof appendTopicMessageWithDedupe>[0]['redisClient'],
-      });
-
-      expect(result).toBe('inserted');
-      expect(hGet).toHaveBeenCalledWith(baseParams.watermarkKey, '0');
-      expect(txn.zAdd).toHaveBeenCalledWith(baseParams.messagesKey, { score: baseParams.timestamp, value: baseParams.serializedMessage });
-      expect(txn.zRemRangeByRank).toHaveBeenCalledWith(baseParams.messagesKey, 0, -(baseParams.maxMessages + 1));
-      expect(txn.hSet).toHaveBeenCalledWith(baseParams.watermarkKey, '0', baseParams.offset);
-      expect(txn.expire).toHaveBeenNthCalledWith(1, baseParams.messagesKey, baseParams.ttlSeconds);
-      expect(txn.expire).toHaveBeenNthCalledWith(2, baseParams.watermarkKey, baseParams.ttlSeconds);
-      expect(txn.exec).toHaveBeenCalledTimes(1);
-    });
+  it('reports not-leader when the ownership token no longer holds the topic leadership', async () => {
+    await expect(append(-1).result).resolves.toBe('not-leader');
   });
 });

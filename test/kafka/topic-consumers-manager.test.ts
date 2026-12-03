@@ -8,6 +8,7 @@ import {
   TOPIC_LEADER_READY_WAIT_TIMEOUT_MS,
   TOPIC_LEADERSHIP_RELEASE_TIMEOUT_MS,
 } from '../../src/kafka/subscribers/constants';
+import { RedisSubscriber } from '../../src/kafka/subscribers/redis-subscriber';
 import { ensureTopicConsumerRunning } from '../../src/kafka/subscribers/topic-consumers-manager';
 import { getRedisClient } from '../../src/redis/redis-client';
 
@@ -16,12 +17,14 @@ jest.mock('../../src/multi-instance', () => ({ thisRelayInstanceId: 'test-instan
 jest.mock('../../src/kafka/schema-registry', () => ({ decode: jest.fn().mockResolvedValue(undefined) }));
 
 const mockDisconnect = jest.fn().mockResolvedValue(undefined);
+const mockFence = jest.fn();
 const mockIsTopicConsumerCaptureReady = jest.fn().mockReturnValue(true);
 const mockReseekToLatestMessages = jest.fn().mockResolvedValue(undefined);
 const mockSubscribeAsTopicConsumer = jest.fn().mockResolvedValue(undefined);
 jest.mock('../../src/kafka/subscribers/redis-subscriber', () => ({
   RedisSubscriber: jest.fn().mockImplementation(() => ({
     consumer: { disconnect: mockDisconnect },
+    fence: mockFence,
     isTopicConsumerCaptureReady: mockIsTopicConsumerCaptureReady,
     reseekToLatestMessages: mockReseekToLatestMessages,
     subscribeAsTopicConsumer: mockSubscribeAsTopicConsumer,
@@ -177,6 +180,22 @@ describe('ensureTopicConsumerRunning', () => {
 
     expect(redis.getReadyLeader()).toBe(ownershipToken);
     expect(mockSubscribeAsTopicConsumer).toHaveBeenCalledWith();
+  });
+
+  it('gives the topic consumer the ownership token that holds the leader key', async () => {
+    const redis = createRedisState();
+    const topic = nextTopic();
+    mockGetRedisClient.mockReturnValue(redis.client as never);
+
+    await ensureTopicConsumerRunning({ brokers: ['kafka:9092'], topic }, subscribeOptions);
+
+    const ownershipToken = redis.getLeader();
+    expectTestOwnershipToken(ownershipToken);
+    expect(RedisSubscriber).toHaveBeenCalledWith(
+      { brokers: ['kafka:9092'], topic },
+      subscribeOptions,
+      { asTopicConsumer: true, ownershipToken },
+    );
   });
 
   it('serializes concurrent cold starts for the same topic', async () => {
@@ -692,32 +711,66 @@ describe('ensureTopicConsumerRunning', () => {
     expect(redis.getReadyLeader()).toBe(redis.getLeader());
   });
 
-  it('fails fast when Kafka disconnect never settles', async () => {
+  it('fences a consumer whose Kafka disconnect never settles and keeps the process running', async () => {
     const redis = createRedisState();
     const topic = nextTopic();
-    const processExitError = new Error('process exit requested');
     const exitSpy = jest.spyOn(process, 'exit').mockImplementation(() => {
-      throw processExitError;
+      throw new Error('process exit requested');
     });
     mockGetRedisClient.mockReturnValue(redis.client as never);
 
     try {
       await ensureTopicConsumerRunning({ brokers: ['kafka:9092'], topic }, subscribeOptions);
+      const staleOwner = redis.getLeader();
       mockDisconnect.mockReturnValueOnce(new Promise(() => undefined));
       mockIsTopicConsumerCaptureReady.mockReturnValue(false);
       await jest.advanceTimersByTimeAsync(
         TOPIC_LEADER_LOCK_RENEW_INTERVAL_MS * TOPIC_CONSUMER_UNHEALTHY_ASSIGNMENT_THRESHOLD,
       );
+      await jest.advanceTimersByTimeAsync(TOPIC_CONSUMER_DISCONNECT_TIMEOUT_MS);
 
-      const checking = expect(ensureTopicConsumerRunning(
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(mockFence).toHaveBeenCalledTimes(1);
+      expect(mockFence.mock.invocationCallOrder[0])
+        .toBeLessThan(mockDisconnect.mock.invocationCallOrder[0]);
+      expect(redis.getLeader()).not.toBe(staleOwner);
+
+      // The topic recovers on the same process: a later subscribe starts a replacement consumer.
+      mockIsTopicConsumerCaptureReady.mockReturnValue(true);
+      await ensureTopicConsumerRunning({ brokers: ['kafka:9092'], topic }, subscribeOptions);
+
+      expect(mockSubscribeAsTopicConsumer).toHaveBeenCalledTimes(2);
+      expectTestOwnershipToken(redis.getLeader());
+      expect(redis.getLeader()).not.toBe(staleOwner);
+      expect(redis.getReadyLeader()).toBe(redis.getLeader());
+    } finally {
+      exitSpy.mockRestore();
+    }
+  });
+
+  it('keeps the process running when a failed startup cannot confirm its disconnect', async () => {
+    const redis = createRedisState();
+    const topic = nextTopic();
+    const exitSpy = jest.spyOn(process, 'exit').mockImplementation(() => {
+      throw new Error('process exit requested');
+    });
+    const assignmentError = new Error(`Timed out waiting for Kafka partition assignment for ${topic}`);
+    mockGetRedisClient.mockReturnValue(redis.client as never);
+    mockSubscribeAsTopicConsumer.mockRejectedValueOnce(assignmentError);
+    mockDisconnect.mockReturnValueOnce(new Promise(() => undefined));
+
+    try {
+      const starting = expect(ensureTopicConsumerRunning(
         { brokers: ['kafka:9092'], topic },
         subscribeOptions,
-      )).rejects.toBe(processExitError);
+      )).rejects.toBe(assignmentError);
       await jest.advanceTimersByTimeAsync(TOPIC_CONSUMER_DISCONNECT_TIMEOUT_MS);
-      await checking;
+      await starting;
 
-      expect(exitSpy).toHaveBeenCalledWith(1);
-      expect(mockSubscribeAsTopicConsumer).toHaveBeenCalledTimes(1);
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(mockFence).toHaveBeenCalledTimes(1);
+      expect(redis.getLeader()).toBeNull();
+      expect(redis.getReadyLeader()).toBeNull();
     } finally {
       exitSpy.mockRestore();
     }
