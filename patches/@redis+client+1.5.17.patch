@@ -1,0 +1,17 @@
+diff --git a/node_modules/@redis/client/dist/lib/client/RESP2/decoder.js b/node_modules/@redis/client/dist/lib/client/RESP2/decoder.js
+index 0f62fc8..066a05e 100644
+--- a/node_modules/@redis/client/dist/lib/client/RESP2/decoder.js
++++ b/node_modules/@redis/client/dist/lib/client/RESP2/decoder.js
+@@ -101,6 +101,12 @@ class RESP2Decoder {
+         this.bufferComposer.reset();
+         this.stringComposer.reset();
+         this.currentStringComposer = this.stringComposer;
++        this.integer = 0;
++        this.isNegativeInteger = undefined;
++        this.bulkStringRemainingLength = undefined;
++        this.arraysInProcess = [];
++        this.initializeArray = false;
++        this.arrayItemType = undefined;
+     }
+     write(chunk) {
+         while (this.cursor < chunk.length) {
