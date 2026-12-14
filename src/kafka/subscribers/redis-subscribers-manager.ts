@@ -11,10 +11,7 @@ import {
   SubscribeParams,
 } from '../../types';
 
-import {
-  MAX_SUBSCRIBER_TTL_SECONDS,
-  SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS,
-} from './constants';
+import { MAX_SUBSCRIBER_TTL_SECONDS } from './constants';
 import { getMessagesFromRedis } from './messages';
 import { DELETE_SUBSCRIBER_CHANNEL } from './redis-channels';
 import { toSubscriberKey } from './redis-keys';
@@ -34,14 +31,11 @@ export class RedisSubscribersManager extends SubscribersManager {
   private readonly redisSubscriberClient: RedisClient = getRedisSubscriberClient();
 
   constructor() {
+    // The base constructor already starts the expired-subscriber timer, and that timer calls this
+    // class's deleteExpiredSubscribers. Starting a second timer here ran the cleanup twice per interval.
     super();
-    this.startDeletingExpiredSubscribers();
     void this.subscribeToDeleteSubscriber();
   }
-
-  protected startDeletingExpiredSubscribers = (): void => {
-    setInterval(this.deleteExpiredSubscribers, SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS);
-  };
 
   protected deleteExpiredSubscribers = async (): Promise<void> => {
     const activeSubscribersIds = await this.getAllSubscribersIdsFromRedis(thisRelayInstanceId);
@@ -93,7 +87,12 @@ export class RedisSubscribersManager extends SubscribersManager {
     await this.redisSubscriberClient.subscribe(DELETE_SUBSCRIBER_CHANNEL, async (subscriberId) => {
       if (this.isLocalSubscriberExists(subscriberId)) {
         log.info({ subscriberId }, 'Deleting local subscriber');
-        await this.deleteSubscriber(subscriberId);
+        try {
+          await this.deleteSubscriber(subscriberId);
+        } catch (error) {
+          // The Redis client does not handle a rejected listener: catch it so it cannot exit the process.
+          log.warn({ error, subscriberId }, 'Deleting local subscriber failed');
+        }
       }
     });
   };

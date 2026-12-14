@@ -1,11 +1,17 @@
+import { SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS } from '../../src/kafka/subscribers/constants';
 import { getMessagesFromRedis } from '../../src/kafka/subscribers/messages';
 import { RedisSubscribersManager } from '../../src/kafka/subscribers/redis-subscribers-manager';
 import { ensureTopicConsumerRunning } from '../../src/kafka/subscribers/topic-consumers-manager';
+import log from '../../src/log';
 import {
   getRedisClient,
   getRedisSubscriberClient,
 } from '../../src/redis/redis-client';
 
+jest.mock('../../src/log', () => ({
+  __esModule: true,
+  default: { debug: jest.fn(), error: jest.fn(), info: jest.fn(), warn: jest.fn() },
+}));
 jest.mock('../../src/redis/redis-client');
 jest.mock('../../src/multi-instance', () => ({ thisRelayInstanceId: 'test-instance' }));
 jest.mock('../../src/kafka/subscribers/messages', () => ({
@@ -50,6 +56,7 @@ const mockGetRedisClient = getRedisClient as jest.MockedFunction<typeof getRedis
 const mockGetRedisSubscriberClient = getRedisSubscriberClient as jest.MockedFunction<typeof getRedisSubscriberClient>;
 const mockGetMessagesFromRedis = getMessagesFromRedis as jest.MockedFunction<typeof getMessagesFromRedis>;
 const mockEnsureTopicConsumerRunning = ensureTopicConsumerRunning as jest.MockedFunction<typeof ensureTopicConsumerRunning>;
+const mockLog = log as jest.Mocked<typeof log>;
 
 type MockRedis = {
   get: jest.Mock;
@@ -137,6 +144,49 @@ describe('RedisSubscribersManager', () => {
 
     expect(mockEnsureTopicConsumerRunning).toHaveBeenCalled();
     expect(messages.map(m => Number(m.timestamp))).toEqual([100, 200, 300]);
+  });
+
+  it('logs and keeps running when Redis fails while deleting expired subscribers', async () => {
+    const { redisClient, redisSubscriberClient } = createRedisMocks();
+    const redisError = new Error('Socket closed unexpectedly');
+    redisClient.keys.mockRejectedValue(redisError);
+    mockGetRedisClient.mockReturnValue(redisClient as never);
+    mockGetRedisSubscriberClient.mockReturnValue(redisSubscriberClient as never);
+    new RedisSubscribersManager();
+
+    await jest.advanceTimersByTimeAsync(SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS);
+
+    expect(redisClient.keys).toHaveBeenCalledTimes(1);
+    expect(mockLog.warn).toHaveBeenCalledWith({ error: redisError }, 'Deleting expired subscribers failed');
+
+    redisClient.keys.mockResolvedValue([]);
+    await jest.advanceTimersByTimeAsync(SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS);
+
+    expect(redisClient.keys).toHaveBeenCalledTimes(2);
+  });
+
+  it('logs and keeps running when Redis fails while deleting a subscriber on a delete announcement', async () => {
+    const { redisClient, redisSubscriberClient } = createRedisMocks();
+    const redisError = new Error('Socket closed unexpectedly');
+    redisClient.multi.mockReturnValue({
+      del: jest.fn().mockReturnThis(),
+      exec: jest.fn().mockRejectedValue(redisError),
+    });
+    mockGetRedisClient.mockReturnValue(redisClient as never);
+    mockGetRedisSubscriberClient.mockReturnValue(redisSubscriberClient as never);
+    const manager = new RedisSubscribersManager();
+    const subscriber = await manager.add(
+      { brokers: ['kafka:9092'], topic: 'test-topic' },
+      { connectionTimeout: undefined, sasl: undefined, ssl: false },
+    );
+    const onDeleteAnnouncement = redisSubscriberClient.subscribe.mock.calls[0][1] as (subscriberId: string) => Promise<void>;
+
+    await expect(onDeleteAnnouncement(subscriber.id)).resolves.toBeUndefined();
+
+    expect(mockLog.warn).toHaveBeenCalledWith(
+      { error: redisError, subscriberId: subscriber.id },
+      'Deleting local subscriber failed',
+    );
   });
 
   it('takeOverSubscribers calls subscribe on each taken-over subscriber', async () => {

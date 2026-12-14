@@ -20,7 +20,12 @@ const handleShutdownAnnouncement = async <T extends string>(message: T) => {
   const { from, to } = JSON.parse(message) as { from: string; to: string };
   if (to === thisRelayInstanceId) {
     log.info({ from, to }, 'Received shutdown announcement');
-    await takeOverSubscribers(from);
+    try {
+      await takeOverSubscribers(from);
+    } catch (error) {
+      // The Redis client does not handle a rejected listener: catch it so it cannot exit the process.
+      log.error({ error, from, to }, 'Taking over subscribers failed');
+    }
   }
 };
 
