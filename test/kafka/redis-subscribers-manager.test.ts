@@ -1,5 +1,6 @@
 import { SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS } from '../../src/kafka/subscribers/constants';
 import { getMessagesFromRedis } from '../../src/kafka/subscribers/messages';
+import { toSubscriberKey } from '../../src/kafka/subscribers/redis-keys';
 import { RedisSubscribersManager } from '../../src/kafka/subscribers/redis-subscribers-manager';
 import { ensureTopicConsumerRunning } from '../../src/kafka/subscribers/topic-consumers-manager';
 import log from '../../src/log';
@@ -165,13 +166,12 @@ describe('RedisSubscribersManager', () => {
     expect(redisClient.keys).toHaveBeenCalledTimes(2);
   });
 
-  it('logs and keeps running when Redis fails while deleting a subscriber on a delete announcement', async () => {
+  it('keeps a subscriber whose Redis delete failed on a delete announcement, so a retry can delete it', async () => {
     const { redisClient, redisSubscriberClient } = createRedisMocks();
     const redisError = new Error('Socket closed unexpectedly');
-    redisClient.multi.mockReturnValue({
-      del: jest.fn().mockReturnThis(),
-      exec: jest.fn().mockRejectedValue(redisError),
-    });
+    const multiDel = jest.fn().mockReturnThis();
+    const multiExec = jest.fn().mockRejectedValueOnce(redisError).mockResolvedValue([]);
+    redisClient.multi.mockReturnValue({ del: multiDel, exec: multiExec });
     mockGetRedisClient.mockReturnValue(redisClient as never);
     mockGetRedisSubscriberClient.mockReturnValue(redisSubscriberClient as never);
     const manager = new RedisSubscribersManager();
@@ -187,6 +187,38 @@ describe('RedisSubscribersManager', () => {
       { error: redisError, subscriberId: subscriber.id },
       'Deleting local subscriber failed',
     );
+    expect(manager.get(subscriber.id)).toBe(subscriber);
+
+    // The retried unsubscribe publishes another delete announcement, and this instance still owns the subscriber.
+    await expect(onDeleteAnnouncement(subscriber.id)).resolves.toBeUndefined();
+
+    expect(multiDel).toHaveBeenCalledTimes(2);
+    expect(multiDel).toHaveBeenLastCalledWith(toSubscriberKey(subscriber.id, 'test-instance'));
+    expect(multiExec).toHaveBeenCalledTimes(2);
+    await expect(multiExec.mock.results[1].value).resolves.toEqual([]);
+    expect(manager.get(subscriber.id)).toBeUndefined();
+  });
+
+  it('does not keep a taken-over subscriber when Redis rejects its SET', async () => {
+    const { redisClient, redisSubscriberClient } = createRedisMocks();
+    const redisError = new Error('Socket closed unexpectedly');
+    redisClient.set.mockRejectedValue(redisError);
+    mockGetRedisClient.mockReturnValue(redisClient as never);
+    mockGetRedisSubscriberClient.mockReturnValue(redisSubscriberClient as never);
+    const serializedSubscriber = JSON.stringify({
+      id: 'sub-takeover',
+      instanceId: 'from-instance',
+      kafkaConfig: { brokers: ['kafka:9092'], connectionTimeout: undefined, sasl: undefined, ssl: false },
+      timeOfSubscription: 1700000000000,
+      topic: 'test-topic',
+    });
+    redisClient.keys.mockResolvedValue(['kafka-relay:from-instance:subscribers:sub-takeover']);
+    redisClient.get.mockResolvedValue(serializedSubscriber);
+    const manager = new RedisSubscribersManager();
+
+    await expect(manager.takeOverSubscribers('from-instance')).rejects.toThrow(redisError);
+
+    expect(manager.get('sub-takeover')).toBeUndefined();
   });
 
   it('takeOverSubscribers calls subscribe on each taken-over subscriber', async () => {

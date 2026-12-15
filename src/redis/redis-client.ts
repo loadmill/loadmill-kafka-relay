@@ -48,6 +48,11 @@ const createRedisClient = (clientType: RedisClientType): RedisClient => {
     redisClient
       .on('error', (error) => {
         log.error(error, `Redis ${clientType} Error`);
+        // When reconnectStrategy gives up, the client closes for good and emits one last error. From then
+        // on every command fails with "The client is closed", so exit and let the supervisor restart us.
+        if (!redisClient.isOpen) {
+          _handleFatalRedisError(error as Error, clientType, 'connection retries');
+        }
       })
       .on('connect', () => {
         log.info({ url }, `Redis ${clientType} is Connected!`);

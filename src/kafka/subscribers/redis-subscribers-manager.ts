@@ -102,8 +102,10 @@ export class RedisSubscribersManager extends SubscribersManager {
   };
 
   private async deleteSubscriber(id: string): Promise<void> {
-    await this.deleteInMemorySubscriber(id);
+    // Delete from Redis first. If that fails, the local entry stays, so this instance still owns the
+    // subscriber and handles a retried unsubscribe (directly, or through DELETE_SUBSCRIBER_CHANNEL).
     await this.deleteSubscriberFromRedis(id);
+    await this.deleteInMemorySubscriber(id);
   }
 
   private deleteSubscriberFromRedis = async (
@@ -133,7 +135,6 @@ export class RedisSubscribersManager extends SubscribersManager {
   private addSubscriberToRedis = async (subscriber: RedisSubscriber) => {
     const { id, instanceId, kafkaConfig, timeOfSubscription, topic } = subscriber;
     log.debug({ id, topic }, 'Adding subscriber to Redis');
-    this.subscribers[id] = subscriber;
     const serializedSubscriber = JSON.stringify({
       id,
       instanceId,
@@ -142,6 +143,9 @@ export class RedisSubscribersManager extends SubscribersManager {
       topic,
     });
     await this.redisClient.set(toSubscriberKey(id), serializedSubscriber, { EX: MAX_SUBSCRIBER_TTL_SECONDS });
+    // Register locally only once Redis has the key. Otherwise a failed SET leaves a local subscriber
+    // with no key, which deleteExpiredSubscribers never removes when this instance has no other keys.
+    this.subscribers[id] = subscriber;
   };
 
   get = (id: string): RedisSubscriber => {
