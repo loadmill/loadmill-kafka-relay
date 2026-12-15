@@ -38,6 +38,7 @@ The Loadmill Kafka Relay aims to simplify the testing of services that use Kafka
   - [Behavior in Multi-Instance Mode](#behavior-in-multi-instance-mode)
   - [API Behavior in Multi-Instance Mode](#api-behavior-in-multi-instance-mode)
   - [Best Practices for Multi-Instance Mode](#best-practices-for-multi-instance-mode)
+  - [Health Check](#health-check)
 
 
 ## Getting Started
@@ -585,3 +586,20 @@ REDIS_CONNECT_RETRIES=5 # The number of connection retries to Redis. Default: 10
 #### Best Practices for Multi-Instance Mode
 
 Multi-instance mode is best suited for scenarios where you have multiple instances running in a virtual environment (in the background) and only expose a single URL for all the instances. This can be achieved using a load balancer (to ensure no single relay becomes overwhelmed) or a reverse proxy.
+
+#### Health Check
+
+Endpoint: `GET /health`
+
+In multi-instance mode every request depends on Redis, so `GET /` alone does not show whether an instance can still serve them. `GET /health` sends a Redis `ECHO` with a random value on the relay's own Redis client and returns `200` only if the same value comes back within the deadline. Otherwise it returns `503` with the reason. Use it as the liveness or readiness probe, so an instance whose Redis client stopped completing commands is restarted or taken out of rotation.
+
+```json
+{ "healthy": true, "redis": "ok" }
+```
+
+Without `REDIS_URL` it always returns `200` with `"redis": "not-used"`.
+
+```bash
+# Optional:
+REDIS_HEALTH_CHECK_TIMEOUT_MS=2000 # How long /health waits for Redis to answer. Default: 2000
+```
