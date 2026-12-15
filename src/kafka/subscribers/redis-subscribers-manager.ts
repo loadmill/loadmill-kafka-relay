@@ -38,11 +38,12 @@ export class RedisSubscribersManager extends SubscribersManager {
   }
 
   protected deleteExpiredSubscribers = async (): Promise<void> => {
+    // Take the snapshot before the lookup, so a subscriber added while KEYS is in flight is not removed.
+    // An empty result removes every local subscriber in the snapshot: Redis has no key for any of them,
+    // for example when a delete reached Redis but its reply was lost.
+    const localSubscribers = Object.entries(this.subscribers);
     const activeSubscribersIds = await this.getAllSubscribersIdsFromRedis(thisRelayInstanceId);
-    if (activeSubscribersIds.length === 0) {
-      return;
-    }
-    await Promise.all(Object.entries(this.subscribers).map(async ([id, subscriber]) => {
+    await Promise.all(localSubscribers.map(async ([id, subscriber]) => {
       if (!activeSubscribersIds.includes(id)) {
         const { timeOfSubscription } = subscriber;
         log.info({ id, timeOfSubscription, topic: subscriber.topic }, 'Unsubscribing expired subscriber');
@@ -142,10 +143,27 @@ export class RedisSubscribersManager extends SubscribersManager {
       timeOfSubscription,
       topic,
     });
-    await this.redisClient.set(toSubscriberKey(id), serializedSubscriber, { EX: MAX_SUBSCRIBER_TTL_SECONDS });
-    // Register locally only once Redis has the key. Otherwise a failed SET leaves a local subscriber
-    // with no key, which deleteExpiredSubscribers never removes when this instance has no other keys.
+    const key = toSubscriberKey(id);
+    try {
+      await this.redisClient.set(key, serializedSubscriber, { EX: MAX_SUBSCRIBER_TTL_SECONDS });
+    } catch (error) {
+      // The SET may have reached Redis with only its reply lost. If the key holds this exact value, the
+      // write happened, and this instance must own the subscriber so that an unsubscribe reaches it.
+      if (!(await this.isStoredInRedis(key, serializedSubscriber))) {
+        throw error;
+      }
+      log.warn({ error, id }, 'Redis SET failed but the subscriber key is stored, continuing');
+    }
+    // Register locally only once Redis has the key, so a failed write leaves no local subscriber without one.
     this.subscribers[id] = subscriber;
+  };
+
+  private isStoredInRedis = async (key: string, value: string): Promise<boolean> => {
+    try {
+      return (await this.redisClient.get(key)) === value;
+    } catch {
+      return false;
+    }
   };
 
   get = (id: string): RedisSubscriber => {
