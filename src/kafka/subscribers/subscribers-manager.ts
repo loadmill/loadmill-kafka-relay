@@ -67,7 +67,14 @@ export class SubscribersManager {
   };
 
   protected startDeletingExpiredSubscribers = (): void => {
-    this.intervalId = setInterval(() => this.deleteExpiredSubscribers(), SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS);
+    // Nothing awaits this timer, so a failure here would be an unhandled rejection, which exits the
+    // process. In multi-instance mode deleteExpiredSubscribers sends Redis commands, and a Redis
+    // connection that closes while one is in flight rejects it. Log the failure; the next run retries.
+    this.intervalId = setInterval(() => {
+      this.deleteExpiredSubscribers().catch((error) => {
+        log.warn({ error }, 'Deleting expired subscribers failed');
+      });
+    }, SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS);
   };
 
   public stopDeletingExpiredSubscribers = (): void => {

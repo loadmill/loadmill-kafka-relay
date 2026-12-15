@@ -11,10 +11,7 @@ import {
   SubscribeParams,
 } from '../../types';
 
-import {
-  MAX_SUBSCRIBER_TTL_SECONDS,
-  SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS,
-} from './constants';
+import { MAX_SUBSCRIBER_TTL_SECONDS } from './constants';
 import { getMessagesFromRedis } from './messages';
 import { DELETE_SUBSCRIBER_CHANNEL } from './redis-channels';
 import { toSubscriberKey } from './redis-keys';
@@ -34,21 +31,19 @@ export class RedisSubscribersManager extends SubscribersManager {
   private readonly redisSubscriberClient: RedisClient = getRedisSubscriberClient();
 
   constructor() {
+    // The base constructor already starts the expired-subscriber timer, and that timer calls this
+    // class's deleteExpiredSubscribers. Starting a second timer here ran the cleanup twice per interval.
     super();
-    this.startDeletingExpiredSubscribers();
     void this.subscribeToDeleteSubscriber();
   }
 
-  protected startDeletingExpiredSubscribers = (): void => {
-    setInterval(this.deleteExpiredSubscribers, SUBSCRIBER_EXPIRY_CHECK_INTERVAL_MS);
-  };
-
   protected deleteExpiredSubscribers = async (): Promise<void> => {
+    // Take the snapshot before the lookup, so a subscriber added while KEYS is in flight is not removed.
+    // An empty result removes every local subscriber in the snapshot: Redis has no key for any of them,
+    // for example when a delete reached Redis but its reply was lost.
+    const localSubscribers = Object.entries(this.subscribers);
     const activeSubscribersIds = await this.getAllSubscribersIdsFromRedis(thisRelayInstanceId);
-    if (activeSubscribersIds.length === 0) {
-      return;
-    }
-    await Promise.all(Object.entries(this.subscribers).map(async ([id, subscriber]) => {
+    await Promise.all(localSubscribers.map(async ([id, subscriber]) => {
       if (!activeSubscribersIds.includes(id)) {
         const { timeOfSubscription } = subscriber;
         log.info({ id, timeOfSubscription, topic: subscriber.topic }, 'Unsubscribing expired subscriber');
@@ -93,7 +88,12 @@ export class RedisSubscribersManager extends SubscribersManager {
     await this.redisSubscriberClient.subscribe(DELETE_SUBSCRIBER_CHANNEL, async (subscriberId) => {
       if (this.isLocalSubscriberExists(subscriberId)) {
         log.info({ subscriberId }, 'Deleting local subscriber');
-        await this.deleteSubscriber(subscriberId);
+        try {
+          await this.deleteSubscriber(subscriberId);
+        } catch (error) {
+          // The Redis client does not handle a rejected listener: catch it so it cannot exit the process.
+          log.warn({ error, subscriberId }, 'Deleting local subscriber failed');
+        }
       }
     });
   };
@@ -103,8 +103,10 @@ export class RedisSubscribersManager extends SubscribersManager {
   };
 
   private async deleteSubscriber(id: string): Promise<void> {
-    await this.deleteInMemorySubscriber(id);
+    // Delete from Redis first. If that fails, the local entry stays, so this instance still owns the
+    // subscriber and handles a retried unsubscribe (directly, or through DELETE_SUBSCRIBER_CHANNEL).
     await this.deleteSubscriberFromRedis(id);
+    await this.deleteInMemorySubscriber(id);
   }
 
   private deleteSubscriberFromRedis = async (
@@ -134,7 +136,6 @@ export class RedisSubscribersManager extends SubscribersManager {
   private addSubscriberToRedis = async (subscriber: RedisSubscriber) => {
     const { id, instanceId, kafkaConfig, timeOfSubscription, topic } = subscriber;
     log.debug({ id, topic }, 'Adding subscriber to Redis');
-    this.subscribers[id] = subscriber;
     const serializedSubscriber = JSON.stringify({
       id,
       instanceId,
@@ -142,7 +143,27 @@ export class RedisSubscribersManager extends SubscribersManager {
       timeOfSubscription,
       topic,
     });
-    await this.redisClient.set(toSubscriberKey(id), serializedSubscriber, { EX: MAX_SUBSCRIBER_TTL_SECONDS });
+    const key = toSubscriberKey(id);
+    try {
+      await this.redisClient.set(key, serializedSubscriber, { EX: MAX_SUBSCRIBER_TTL_SECONDS });
+    } catch (error) {
+      // The SET may have reached Redis with only its reply lost. If the key holds this exact value, the
+      // write happened, and this instance must own the subscriber so that an unsubscribe reaches it.
+      if (!(await this.isStoredInRedis(key, serializedSubscriber))) {
+        throw error;
+      }
+      log.warn({ error, id }, 'Redis SET failed but the subscriber key is stored, continuing');
+    }
+    // Register locally only once Redis has the key, so a failed write leaves no local subscriber without one.
+    this.subscribers[id] = subscriber;
+  };
+
+  private isStoredInRedis = async (key: string, value: string): Promise<boolean> => {
+    try {
+      return (await this.redisClient.get(key)) === value;
+    } catch {
+      return false;
+    }
   };
 
   get = (id: string): RedisSubscriber => {
