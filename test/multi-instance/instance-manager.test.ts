@@ -1,10 +1,20 @@
 import { takeOverSubscribers } from '../../src/kafka/subscribers';
+import { ensureTopicConsumerRunning } from '../../src/kafka/subscribers/topic-consumers-manager';
 import log from '../../src/log';
-import { subscribeToShutdownAnnouncement } from '../../src/multi-instance/instance-manager';
-import { getRedisSubscriberClient } from '../../src/redis/redis-client';
+import { onShutdown, subscribeToShutdownAnnouncement } from '../../src/multi-instance/instance-manager';
+import { getRedisClient, getRedisSubscriberClient } from '../../src/redis/redis-client';
+
+const mockDisconnect = jest.fn(() => new Promise<void>(resolve => setImmediate(resolve)));
 
 jest.mock('../../src/kafka/subscribers', () => ({
   takeOverSubscribers: jest.fn(),
+}));
+jest.mock('../../src/kafka/subscribers/redis-subscriber', () => ({
+  RedisSubscriber: jest.fn(() => ({
+    consumer: { disconnect: mockDisconnect },
+    fence: jest.fn(),
+    subscribeAsTopicConsumer: jest.fn(),
+  })),
 }));
 jest.mock('../../src/log', () => ({
   __esModule: true,
@@ -22,6 +32,32 @@ const mockLog = log as jest.Mocked<typeof log>;
 describe('shutdown announcement', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  it('leaves Kafka groups and releases topic leadership before announcing handover', async () => {
+    const redis = {
+      disconnect: jest.fn(),
+      eval: jest.fn().mockResolvedValue(1),
+      mGet: jest.fn().mockResolvedValue([null, null]),
+      publish: jest.fn(),
+      set: jest.fn().mockResolvedValue('OK'),
+      zRange: jest.fn().mockResolvedValue(['other-instance']),
+      zRem: jest.fn(),
+    };
+    jest.mocked(getRedisClient).mockReturnValue(redis as never);
+    mockGetRedisSubscriberClient.mockReturnValue({ disconnect: jest.fn(), unsubscribe: jest.fn() } as never);
+    for (const topic of ['orders', 'payments']) {
+      await ensureTopicConsumerRunning({ brokers: ['kafka:9092'], topic }, {});
+    }
+    redis.eval.mockClear();
+
+    redis.publish.mockImplementation(() => {
+      expect(mockDisconnect).toHaveBeenCalledTimes(2);
+      expect(redis.eval).toHaveBeenCalledTimes(2);
+    });
+    await onShutdown();
+
+    expect(redis.publish).toHaveBeenCalledTimes(1);
   });
 
   it('logs and keeps running when taking over subscribers fails', async () => {
