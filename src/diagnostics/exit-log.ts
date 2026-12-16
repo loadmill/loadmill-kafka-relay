@@ -2,9 +2,17 @@ import log from '../log';
 
 import { getMemoryUsageStats } from './memory';
 
-export const initExitHandlers = (): void => {
+const SHUTDOWN_TIMEOUT_MS = 5000;
 
-  const logExitContextAndExit = (signal: NodeJS.Signals) => {
+export const initExitHandlers = (onShutdown: () => Promise<void>): void => {
+  let shuttingDown = false;
+
+  const shutdown = async (signal: NodeJS.Signals) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+
     try {
       log.info(
         {
@@ -21,14 +29,22 @@ export const initExitHandlers = (): void => {
       // ignore
     }
 
+    const deadline = setTimeout(() => {
+      log.error({ signal, timeoutMs: SHUTDOWN_TIMEOUT_MS }, 'Shutdown timed out');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+
+    try {
+      await onShutdown();
+    } catch (error) {
+      log.error({ error }, 'Shutdown failed');
+      return process.exit(1);
+    } finally {
+      clearTimeout(deadline);
+    }
     process.exit(0);
   };
 
-  process.once('SIGINT', () => {
-    logExitContextAndExit('SIGINT');
-  });
-
-  process.once('SIGTERM', () => {
-    logExitContextAndExit('SIGTERM');
-  });
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 };

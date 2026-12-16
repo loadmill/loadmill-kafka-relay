@@ -22,7 +22,8 @@ import {
 export const produceMessage = async (
   { brokers, message, topic }: ProduceParams,
   options: ProduceOptions,
-): Promise<RecordMetadata> => {
+  isClientDisconnected: () => boolean,
+): Promise<RecordMetadata | undefined> => {
   const { connectionTimeout, sasl, ssl = false } = options;
 
   const kafka = new Kafka({
@@ -42,13 +43,21 @@ export const produceMessage = async (
   });
   await producer.connect();
 
-  const [recordMetaData] = await producer.send({
-    messages: [await prepareProduceMessage(message, options)],
-    topic,
-  });
+  try {
+    if (isClientDisconnected()) {
+      return;
+    }
 
-  await producer.disconnect();
-  return recordMetaData;
+    const preparedMessage = await prepareProduceMessage(message, options);
+    if (isClientDisconnected()) {
+      return;
+    }
+
+    const [metadata] = await producer.send({ messages: [preparedMessage], topic });
+    return metadata;
+  } finally {
+    await producer.disconnect();
+  }
 };
 
 const prepareProduceMessage = async (message: ProduceMessage, options: ProduceOptions) => {

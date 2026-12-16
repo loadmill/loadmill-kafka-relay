@@ -37,7 +37,7 @@ import {
   SubscribeParams,
 } from './types';
 
-const app = Fastify({
+export const app = Fastify({
   logger: pinoLogger,
 });
 
@@ -109,7 +109,7 @@ app.post('/produce', {
   schema: produceValidationSchema,
 }, async (request) => {
   const { brokers, connectionTimeout, conversions, encode, message, topic, sasl, ssl } = request.body as ProduceParams & ProduceOptions;
-  const recordMetaData = await produceMessage(
+  return produceMessage(
     { brokers, message, topic },
     {
       connectionTimeout: getConnectionTimeout(connectionTimeout),
@@ -118,8 +118,8 @@ app.post('/produce', {
       sasl,
       ssl,
     },
+    () => request.socket.destroyed,
   );
-  return recordMetaData;
 });
 
 app.post('/registry', {
@@ -148,8 +148,3 @@ app.get('/debug', async () => {
 app.setValidatorCompiler(compile);
 
 app.setErrorHandler(serverErrorHandler);
-
-void app.listen({
-  host: '0.0.0.0',
-  port: Number(process.env.LOADMILL_KAFKA_SERVER_PORT) || 3000,
-});

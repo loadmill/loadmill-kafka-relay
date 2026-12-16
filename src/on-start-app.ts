@@ -8,19 +8,30 @@ import log from './log';
 import {
   initializeMultiInstance,
   isMultiInstance,
+  onShutdown,
 } from './multi-instance';
+import { app } from './router';
+
+const HTTP_DRAIN_TIMEOUT_MS = 3000;
 
 log.info('Starting Kafka Relay App');
 
 initCrashLog();
-initExitHandlers();
 initPeriodicDiagnosticsLogger();
 
-if (isMultiInstance()) {
-  log.info('This Relay supports multi-instance mode');
-  void initializeMultiInstance();
-} else {
-  log.info('This Relay runs in single instance mode');
-}
+const multiInstance = isMultiInstance();
+log.info(multiInstance ? 'This Relay supports multi-instance mode' : 'This Relay runs in single instance mode');
+const multiInstanceReady = multiInstance ? initializeMultiInstance() : undefined;
+
+initExitHandlers(async () => {
+  // Long-running /consume requests must leave time for the Redis handover.
+  const forceClose = setTimeout(() => app.server.closeAllConnections(), HTTP_DRAIN_TIMEOUT_MS);
+  await app.close().finally(() => clearTimeout(forceClose));
+
+  if (multiInstanceReady) {
+    await multiInstanceReady;
+    await onShutdown();
+  }
+});
 
 void handleKafkaRegistryEnvVars();
