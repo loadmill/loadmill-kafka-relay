@@ -1,4 +1,5 @@
 import { takeOverSubscribers } from '../kafka/subscribers';
+import { stopAllTopicConsumers } from '../kafka/subscribers/topic-consumers-manager';
 import log from '../log';
 import {
   getRedisClient,
@@ -37,6 +38,8 @@ export const registerInstance = async (): Promise<void> => {
 export const onShutdown = async (): Promise<void> => {
   log.info('Starting shutdown process');
   await unregisterInstance();
+  // Leave Kafka groups before the next relay tries to claim their partitions.
+  await stopAllTopicConsumers();
   await announceShutdown();
   await cleanupOnShutdown();
   log.info('Completed shutdown process');

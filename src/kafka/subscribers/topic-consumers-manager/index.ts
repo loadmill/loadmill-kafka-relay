@@ -621,6 +621,13 @@ const startLeadershipRenewal = (
   entry.renewIntervalId.unref();
 };
 
+export const stopAllTopicConsumers = async (): Promise<void> => {
+  const redisClient = getRedisClient();
+  await Promise.all(Array.from(topics.keys(), topic =>
+    stopTopicConsumer(topic, redisClient, 'relay shutdown'),
+  ));
+};
+
 const stopTopicConsumer = async (
   topic: string,
   redisClient: RedisClient,
